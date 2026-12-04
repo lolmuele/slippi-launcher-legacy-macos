@@ -1,0 +1,51 @@
+// Added by slippi-launcher-legacy-macos (unofficial build for macOS 10.13–10.15).
+//
+// The official self-updater would replace this build with the official one,
+// which needs macOS 11. Instead, check this repo's releases and point the user
+// at the download page. Nothing is downloaded or installed automatically.
+import { app, dialog, shell } from "electron";
+import log from "electron-log";
+import { coerce, gt } from "semver";
+
+import { getLatestRelease } from "./fetch_cross_origin/github";
+
+const OWNER = "lolmuele";
+const REPO = "slippi-launcher-legacy-macos";
+const RELEASES_URL = `https://github.com/${OWNER}/${REPO}/releases/latest`;
+
+let notifiedVersion: string | undefined;
+
+export async function checkForLegacyUpdate(): Promise<{ updateAvailable: boolean }> {
+  try {
+    const release = await getLatestRelease(OWNER, REPO);
+    const latest = coerce(release.tag_name)?.version;
+    const current = app.getVersion();
+    if (!latest || !gt(latest, current)) {
+      return { updateAvailable: false };
+    }
+
+    log.info(`Legacy macOS build ${latest} is available (running ${current})`);
+    if (notifiedVersion !== latest) {
+      notifiedVersion = latest;
+      // Don't await: the startup check must not wait for the user to click.
+      dialog
+        .showMessageBox({
+          type: "info",
+          message: `Slippi Launcher ${latest} is available`,
+          detail:
+            "Download the new version of this macOS 10.13–10.15 build and install it the same way as before. " +
+            "Your settings and replays are kept.\n\n" +
+            "Don't install the official update from slippi.gg: it needs macOS 11 or later.",
+          buttons: ["Open download page", "Later"],
+          defaultId: 0,
+          cancelId: 1,
+        })
+        .then(({ response }) => (response === 0 ? shell.openExternal(RELEASES_URL) : undefined))
+        .catch(log.warn);
+    }
+    return { updateAvailable: true };
+  } catch (err) {
+    log.warn("Legacy update check failed:", err);
+    return { updateAvailable: false };
+  }
+}

@@ -1,0 +1,336 @@
+name: Build legacy macOS Launcher
+
+# Builds the latest upstream Slippi Launcher with Electron 26 so it runs on
+# macOS 10.13–10.15, checks it, and publishes it as a release of this repo.
+# Runs daily; does nothing if this upstream version was already published.
+
+on:
+  workflow_dispatch:
+    inputs:
+      launcher_ref:
+        description: Upstream Launcher tag, e.g. v2.15.2 (empty = latest release)
+        required: false
+        default: ""
+      electron_version:
+        description: Electron version (empty = latest 26.x)
+        required: false
+        default: ""
+      macos_min:
+        description: Minimum macOS version
+        required: false
+        default: "10.13"
+      force:
+        description: Rebuild and re-upload even if the release already exists
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 9 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-legacy-launcher
+  cancel-in-progress: false
+
+env:
+  MACOS_MIN: ${{ inputs.macos_min || '10.13' }}
+
+jobs:
+  resolve:
+    name: Find the upstream version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.r.outputs.tag }}
+      version: ${{ steps.r.outputs.version }}
+      release: ${{ steps.r.outputs.release }}
+      electron: ${{ steps.r.outputs.electron }}
+      skip: ${{ steps.r.outputs.skip }}
+    steps:
+      - id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.launcher_ref }}
+          INPUT_ELECTRON: ${{ inputs.electron_version }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_REF:-$(gh api repos/project-slippi/slippi-launcher/releases/latest --jq .tag_name)}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Unexpected upstream tag '$tag'"; exit 1; }
+          electron="${INPUT_ELECTRON:-$(npm view 'electron@^26' version --json | jq -r '[.] | flatten | sort_by(split(".") | map(tonumber)) | last')}"
+          [[ "$electron" =~ ^26\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Expected an Electron 26.x version, got '$electron'"; exit 1; }
+          version="${tag#v}"
+          release="v${version}-legacy"
+          skip=false
+          if gh release view "$release" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [[ "$FORCE" != "true" ]]; then
+            skip=true
+          fi
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "release=$release"
+            echo "electron=$electron"
+            echo "skip=$skip"
+          } >> "$GITHUB_OUTPUT"
+          if [[ $skip == true ]]; then
+            echo "$release is already published; nothing to do." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Building $release from upstream $tag with Electron $electron for macOS $MACOS_MIN." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  check-dolphin:
+    name: Check Slippi Dolphin runs on macOS ${{ inputs.macos_min || '10.13' }}
+    needs: resolve
+    if: needs.resolve.outputs.skip != 'true'
+    runs-on: macos-15-intel
+    outputs:
+      tag: ${{ steps.d.outputs.tag }}
+      summary: ${{ steps.d.outputs.summary }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: d
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/project-slippi/Ishiiruka/releases/latest --jq .tag_name)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          gh release download "$tag" -R project-slippi/Ishiiruka -p '*-Mac.dmg' -D "$RUNNER_TEMP/dolphin"
+          dmg=$(ls "$RUNNER_TEMP"/dolphin/*.dmg)
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dolphin-mnt" "$dmg"
+          set +e
+          bash scripts/check-minos.sh "$MACOS_MIN" "$RUNNER_TEMP/dolphin-mnt" | tee "$RUNNER_TEMP/dolphin-minos.txt"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "Rust extension files:"; find "$RUNNER_TEMP/dolphin-mnt" -iname '*slippi_rust*' || true
+          hdiutil detach "$RUNNER_TEMP/dolphin-mnt" || true
+          summary=$(sed -n 's/^SUMMARY: //p' "$RUNNER_TEMP/dolphin-minos.txt")
+          echo "summary=$summary" >> "$GITHUB_OUTPUT"
+          { echo "### Slippi Dolphin $tag"; echo '```'; cat "$RUNNER_TEMP/dolphin-minos.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [[ $rc -ne 0 ]]; then
+            echo "::error::Official Slippi Dolphin $tag needs a newer macOS than $MACOS_MIN. See PLAN Step 4: rebuild it for $MACOS_MIN."
+          fi
+          exit $rc
+
+  build:
+    name: Build and test the Launcher
+    needs: resolve
+    if: needs.resolve.outputs.skip != 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    outputs:
+      minos: ${{ steps.verify.outputs.minos }}
+      smoke: ${{ steps.smoke.outputs.result }}
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      ELECTRON_VERSION: ${{ needs.resolve.outputs.electron }}
+      # Native modules (better-sqlite3, ...) must be compiled for the old macOS.
+      MACOSX_DEPLOYMENT_TARGET: ${{ inputs.macos_min || '10.13' }}
+      CFLAGS: -mmacosx-version-min=${{ inputs.macos_min || '10.13' }}
+      CXXFLAGS: -mmacosx-version-min=${{ inputs.macos_min || '10.13' }}
+      LDFLAGS: -mmacosx-version-min=${{ inputs.macos_min || '10.13' }}
+      # No Apple Developer certificate: build unsigned.
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: legacy
+
+      - uses: actions/checkout@v7
+        with:
+          repository: project-slippi/slippi-launcher
+          ref: ${{ needs.resolve.outputs.tag }}
+          path: launcher
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.x
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Patch for Electron 26 and macOS ${{ env.MACOSX_DEPLOYMENT_TARGET }}
+        run: bash legacy/scripts/patch-launcher.sh launcher "$ELECTRON_VERSION" "$MACOSX_DEPLOYMENT_TARGET"
+
+      - name: Archive the patched source (GPL-3.0)
+        working-directory: launcher
+        run: |
+          set -euo pipefail
+          git add -A
+          tree=$(git write-tree)
+          git diff --cached --stat
+          git archive --format=tar.gz --prefix="slippi-launcher-$VERSION-legacy/" \
+            -o "$RUNNER_TEMP/slippi-launcher-$VERSION-legacy-source.tar.gz" "$tree"
+          git reset -q
+
+      - name: Recover the build config from the official release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" -R project-slippi/slippi-launcher -p '*-x64-mac.zip' -D "$RUNNER_TEMP/official"
+          ditto -x -k "$RUNNER_TEMP"/official/*.zip "$RUNNER_TEMP/official/x"
+          python3 -I legacy/scripts/extract-env.py "$RUNNER_TEMP/official/x/Slippi Launcher.app" > launcher/.env
+          rm -rf "$RUNNER_TEMP/official"
+
+      - name: Install dependencies
+        working-directory: launcher
+        run: |
+          npm install --no-audit --no-fund
+          node node_modules/electron/install.js
+
+      - name: Typecheck (Electron 26 types)
+        working-directory: launcher
+        run: npm run typecheck
+
+      - name: Package
+        working-directory: launcher
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+          USE_HARD_LINKS: "false"
+        run: npm run package -- --mac --x64
+
+      - name: Typecheck (Node 18 types)
+        working-directory: launcher
+        run: |
+          npm install --no-save --legacy-peer-deps --ignore-scripts --no-audit --no-fund @types/node@18
+          npm run typecheck
+
+      - name: Verify the app
+        id: verify
+        run: |
+          set -euo pipefail
+          app=$(find launcher/release/build -maxdepth 2 -name 'Slippi Launcher.app' -type d | head -1)
+          [[ -n "$app" ]] || { echo "::error::No Slippi Launcher.app in release/build"; exit 1; }
+          echo "APP=$PWD/$app" >> "$GITHUB_ENV"
+          plist() { /usr/libexec/PlistBuddy -c "Print :$2" "$1"; }
+
+          ev=$(plist "$app/Contents/Frameworks/Electron Framework.framework/Resources/Info.plist" CFBundleVersion)
+          echo "Electron framework: $ev"
+          [[ "$ev" == "$ELECTRON_VERSION" ]] || { echo "::error::Bundled Electron is $ev, expected $ELECTRON_VERSION"; exit 1; }
+
+          lsmin=$(plist "$app/Contents/Info.plist" LSMinimumSystemVersion)
+          echo "LSMinimumSystemVersion: $lsmin"
+          [[ "$lsmin" == "$MACOSX_DEPLOYMENT_TARGET" ]] || { echo "::error::LSMinimumSystemVersion is $lsmin"; exit 1; }
+
+          find "$app" -name '*.node' -print
+          find "$app" -path '*better-sqlite3*' -name '*.node' | grep -q . || { echo "::error::better-sqlite3 native module missing"; exit 1; }
+
+          bash legacy/scripts/check-minos.sh "$MACOSX_DEPLOYMENT_TARGET" "$app" | tee "$RUNNER_TEMP/launcher-minos.txt"
+          echo "minos=$(sed -n 's/^SUMMARY: //p' "$RUNNER_TEMP/launcher-minos.txt")" >> "$GITHUB_OUTPUT"
+          { echo "### Launcher"; echo "Electron $ev, LSMinimumSystemVersion $lsmin"; echo '```'; cat "$RUNNER_TEMP/launcher-minos.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke test (launch on the runner)
+        id: smoke
+        run: |
+          rc=0
+          node legacy/scripts/smoke-test.mjs "$APP" "$RUNNER_TEMP/smoke" 30 || rc=$?
+          cat "$RUNNER_TEMP/smoke/report.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "result=$([[ $rc -eq 0 ]] && echo passed || echo failed)" >> "$GITHUB_OUTPUT"
+          pkill -f 'Slippi Launcher.app' || true
+          exit $rc
+
+      - name: Upload smoke-test screenshot and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-test
+          path: ${{ runner.temp }}/smoke
+          if-no-files-found: ignore
+
+      - name: Prepare release files
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dmgs=(launcher/release/build/*.dmg)
+          [[ ${#dmgs[@]} -eq 1 ]] || { echo "::error::Expected one DMG, found: ${dmgs[*]}"; exit 1; }
+          mkdir -p out
+          cp "${dmgs[0]}" "out/Slippi-Launcher-$VERSION-legacy-x64.dmg"
+          cp "${dmgs[0]}" "out/Slippi-Launcher-Legacy-macOS.dmg"
+          mv "$RUNNER_TEMP/slippi-launcher-$VERSION-legacy-source.tar.gz" out/
+          (cd out && shasum -a 256 * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: out
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    needs: [resolve, check-dolphin, build]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      RELEASE: ${{ needs.resolve.outputs.release }}
+      ELECTRON: ${{ needs.resolve.outputs.electron }}
+      LAUNCHER_MINOS: ${{ needs.build.outputs.minos }}
+      SMOKE: ${{ needs.build.outputs.smoke }}
+      DOLPHIN_TAG: ${{ needs.check-dolphin.outputs.tag }}
+      DOLPHIN_MINOS: ${{ needs.check-dolphin.outputs.summary }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: out
+
+      - name: Write release notes
+        run: |
+          repo_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          upstream="https://github.com/project-slippi/slippi-launcher/releases/tag/$TAG"
+          cat > notes.md <<EOF
+          Unofficial build of [Slippi Launcher $TAG]($upstream) for Intel Macs on **macOS $MACOS_MIN through 10.15 Catalina**. Not affiliated with or supported by Project Slippi. On macOS 11 or later, use the official download from [slippi.gg](https://slippi.gg).
+
+          **Download:** \`Slippi-Launcher-Legacy-macOS.dmg\` (the same file as \`Slippi-Launcher-$VERSION-legacy-x64.dmg\`).
+
+          **Install:** drag Slippi Launcher to Applications. The app is unsigned, so open it the first time with **right-click → Open → Open**. See the [README]($repo_url#readme) if macOS says it's damaged.
+
+          ### Build details
+
+          * Upstream: [$TAG]($upstream) (see its changelog)
+          * Electron $ELECTRON (Chromium 116, Node 18) instead of upstream's Electron 34, which needs macOS 11. Electron 26 no longer receives security fixes.
+          * Launcher binaries: $LAUNCHER_MINOS
+          * Slippi Dolphin $DOLPHIN_TAG (downloaded by the Launcher): $DOLPHIN_MINOS
+          * Launch test on GitHub's macOS 15 Intel runner: $SMOKE
+          * Changes from upstream: [NOTES.md]($repo_url/blob/main/NOTES.md). Patched source: \`slippi-launcher-$VERSION-legacy-source.tar.gz\` (GPL-3.0).
+          EOF
+          cat notes.md
+
+      - name: Create or update the release
+        run: |
+          set -euo pipefail
+          title="Slippi Launcher $VERSION for macOS $MACOS_MIN+ (unofficial)"
+          if gh release view "$RELEASE" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE" out/* -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE" -R "$GITHUB_REPOSITORY" --title "$title" --notes-file notes.md --latest
+          else
+            gh release create "$RELEASE" out/* -R "$GITHUB_REPOSITORY" --title "$title" --notes-file notes.md --latest
+          fi
+          echo "Published [$RELEASE]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$RELEASE)" >> "$GITHUB_STEP_SUMMARY"
+
+  # GitHub turns off scheduled workflows in public repos after 60 days without
+  # repository activity. A commit every 30 quiet days keeps the daily check on.
+  keepalive:
+    name: Keep the schedule enabled
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          set -euo pipefail
+          last=$(git log -1 --format=%ct)
+          if (( $(date +%s) - last > 30 * 86400 )); then
+            date -u +%Y-%m-%dT%H:%M:%SZ > last-checked.txt
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add last-checked.txt
+            git commit -m "Record the daily build check (keeps the schedule enabled)"
+            git push
+          else
+            echo "Last commit is recent; nothing to do."
+          fi
