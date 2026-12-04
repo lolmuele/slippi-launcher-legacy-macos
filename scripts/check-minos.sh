@@ -34,8 +34,17 @@ ver_gt() {
 
 # Highest minimum-OS version recorded in one Mach-O file (all slices).
 # Never fails: a file otool can't read yields no output (reported as UNKNOWN).
+# otool reads "name(member)" as an archive member, so a file whose name ends in
+# ")" (Electron's "Helper (GPU)" etc.) is read through a plain-named symlink.
+LINK_DIR=$(mktemp -d)
+trap 'rm -rf "$LINK_DIR"' EXIT
 minos_of() {
-  { otool -l "$1" 2>/dev/null || true; } | awk '
+  local path=$1
+  if [[ "$path" == *")" ]]; then
+    ln -sf "$(cd "$(dirname "$path")" && pwd)/$(basename "$path")" "$LINK_DIR/macho"
+    path="$LINK_DIR/macho"
+  fi
+  { otool -l "$path" 2>/dev/null || true; } | awk '
     $1 == "cmd" { mode = ($2 == "LC_BUILD_VERSION") ? 1 : ($2 == "LC_VERSION_MIN_MACOSX") ? 2 : 0; next }
     mode == 1 && $1 == "minos"   { print $2; mode = 0 }
     mode == 2 && $1 == "version" { print $2; mode = 0 }
