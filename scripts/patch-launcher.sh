@@ -98,6 +98,13 @@ delete cfg.asarUnpack;
 // -mmacosx-version-min flags, instead of using prebuilt binaries whose
 // minimum macOS version is unknown.
 cfg.buildDependenciesFromSource = true;
+// Those freshly built modules are what loads (node-gyp-build and bindings
+// prefer build/Release). Leave out the prebuilt binaries for other platforms
+// and the rebuild cache, so the app only ships what it runs.
+need(Array.isArray(cfg.files), "files missing");
+for (const pattern of ["!**/node_modules/*/prebuilds/**", "!**/node_modules/*/bin/**/*.node"]) {
+  if (!cfg.files.includes(pattern)) cfg.files.push(pattern);
+}
 // The official app updates from project-slippi/slippi-launcher. This build
 // must never pick that up, so point the update metadata at this repo.
 cfg.publish = { provider: "github", owner: "lolmuele", repo: "slippi-launcher-legacy-macos" };

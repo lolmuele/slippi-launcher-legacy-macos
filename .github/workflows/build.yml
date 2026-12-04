@@ -191,7 +191,7 @@ jobs:
           [[ "$lsmin" == "$MACOSX_DEPLOYMENT_TARGET" ]] || { echo "::error::LSMinimumSystemVersion is $lsmin"; exit 1; }
 
           find "$app" -name '*.node' -print
-          find "$app" -path '*better-sqlite3*' -name '*.node' | grep -q . || { echo "::error::better-sqlite3 native module missing"; exit 1; }
+          [[ -n "$(find "$app" -path '*better-sqlite3/build/Release/*' -name 'better_sqlite3.node')" ]] || { echo "::error::better-sqlite3 native module missing"; exit 1; }
 
           bash legacy/scripts/check-minos.sh "$MACOSX_DEPLOYMENT_TARGET" "$app" | tee "$RUNNER_TEMP/launcher-minos.txt"
           echo "minos=$(sed -n 's/^SUMMARY: //p' "$RUNNER_TEMP/launcher-minos.txt")" >> "$GITHUB_OUTPUT"
