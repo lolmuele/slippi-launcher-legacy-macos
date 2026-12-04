@@ -11,8 +11,9 @@
 # that macOS.
 #
 # Prints one line per file above the limit and a final "SUMMARY:" line.
-# Exits 1 if any file is above MAX. macOS only (needs otool and file).
+# Exits 1 if any file is above MAX or its version can't be read. macOS only (needs otool and file).
 set -euo pipefail
+trap 'echo "check-minos.sh: failed at line $LINENO" >&2' ERR
 
 MAX=${1:?max macOS version, e.g. 10.13}
 shift
@@ -32,12 +33,13 @@ ver_gt() {
 }
 
 # Highest minimum-OS version recorded in one Mach-O file (all slices).
+# Never fails: a file otool can't read yields no output (reported as UNKNOWN).
 minos_of() {
-  otool -l "$1" 2>/dev/null | awk '
+  { otool -l "$1" 2>/dev/null || true; } | awk '
     $1 == "cmd" { mode = ($2 == "LC_BUILD_VERSION") ? 1 : ($2 == "LC_VERSION_MIN_MACOSX") ? 2 : 0; next }
     mode == 1 && $1 == "minos"   { print $2; mode = 0 }
     mode == 2 && $1 == "version" { print $2; mode = 0 }
-  ' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1
+  ' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1 || true
 }
 
 checked=0
@@ -47,12 +49,15 @@ highest=0
 highest_file=""
 
 while IFS= read -r -d '' f; do
-  file -b "$f" | grep -q 'Mach-O' || continue
+  case "$(file -b "$f" 2>/dev/null || true)" in
+    *Mach-O*) ;;
+    *) continue ;;
+  esac
   checked=$((checked + 1))
   v=$(minos_of "$f")
   if [[ -z "$v" ]]; then
     unknown=$((unknown + 1))
-    echo "UNKNOWN (no version load command): $f"
+    echo "UNKNOWN (couldn't read its minimum macOS version): $f"
     continue
   fi
   if ver_gt "$v" "$highest"; then
@@ -71,10 +76,8 @@ if [[ $checked -eq 0 ]]; then
 fi
 
 echo "Highest: $highest in ${highest_file#"$PWD"/}"
-if [[ $bad -gt 0 ]]; then
-  echo "SUMMARY: FAIL, $bad of $checked Mach-O files need macOS newer than $MAX (highest minos $highest)"
+if [[ $bad -gt 0 || $unknown -gt 0 ]]; then
+  echo "SUMMARY: FAIL, of $checked Mach-O files $bad need macOS newer than $MAX and $unknown couldn't be read (highest minos $highest)"
   exit 1
 fi
-note=""
-[[ $unknown -gt 0 ]] && note=", $unknown without a version"
-echo "SUMMARY: OK, all $checked Mach-O files load on macOS $MAX (highest minos $highest$note)"
+echo "SUMMARY: OK, all $checked Mach-O files load on macOS $MAX (highest minos $highest)"
