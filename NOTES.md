@@ -99,6 +99,11 @@ The mainline Dolphin beta targets macOS 11 and can't be used.
 
 ## Version log
 
-* **v2.15.2**: first build. Patches 1–12. Verified locally on Linux with
-  Electron 26.6.10: install, both typechecks, production build, database
-  migrations, and a launch with a clean renderer console.
+* **v2.15.2** (2026-12-04): first build, Electron 26.6.10, patches 1–12.
+  CI: both typechecks pass; all 19 Mach-O files in the app have minos ≤ 10.13;
+  the launch test on macOS 15 Intel shows the login screen with no renderer
+  errors, and the Launcher downloads and installs both rebuilt Dolphins
+  (v3.7.0) from this repo. Dolphin v3.7.0 rebuild: all 4 Mach-O files per
+  config at minos 10.13, `--version` reports 3.7.0, and it imports only basic
+  libcurl functions (`curl_easy_init/setopt/perform/cleanup`), which exist in
+  10.13's system curl 7.54.
