@@ -1,0 +1,212 @@
+name: Build legacy macOS Dolphin
+
+# Official Slippi Dolphin targets macOS 10.13 in CMake, but its CI bundles
+# Homebrew libraries (libao, hidapi) built for macOS 14, so it doesn't load on
+# 10.13. This rebuilds stable Slippi Dolphin (Ishiiruka), Netplay and Playback,
+# without those Homebrew libraries, and publishes it as a release the patched
+# Launcher downloads from. Called by build.yml every day; can also be run alone.
+
+on:
+  workflow_call:
+    inputs:
+      force:
+        type: boolean
+        default: false
+    outputs:
+      tag:
+        value: ${{ jobs.resolve.outputs.tag }}
+      summary:
+        value: ${{ jobs.resolve.outputs.summary }}
+  workflow_dispatch:
+    inputs:
+      dolphin_ref:
+        description: Ishiiruka tag, e.g. v3.7.0 (empty = latest release)
+        required: false
+        default: ""
+      force:
+        description: Rebuild and re-upload even if the release already exists
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  MACOS_MIN: "10.13"
+
+jobs:
+  resolve:
+    name: Find the Dolphin version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.r.outputs.tag }}
+      version: ${{ steps.r.outputs.version }}
+      release: ${{ steps.r.outputs.release }}
+      skip: ${{ steps.r.outputs.skip }}
+      summary: ${{ steps.r.outputs.summary }}
+    steps:
+      - id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.dolphin_ref }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_REF:-$(gh api repos/project-slippi/Ishiiruka/releases/latest --jq .tag_name)}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Unexpected Ishiiruka tag '$tag'"; exit 1; }
+          version="${tag#v}"
+          release="dolphin-${tag}-legacy"
+          skip=false
+          summary="rebuilt for macOS $MACOS_MIN in this run"
+          if gh release view "$release" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [[ "$FORCE" != "true" ]]; then
+            skip=true
+            summary="rebuilt for macOS $MACOS_MIN: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$release"
+          fi
+          {
+            echo "tag=$tag"; echo "version=$version"; echo "release=$release"; echo "skip=$skip"; echo "summary=$summary"
+          } >> "$GITHUB_OUTPUT"
+          echo "Dolphin $tag: $([[ $skip == true ]] && echo "already published as $release" || echo "building $release")" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build Dolphin (${{ matrix.config }})
+    needs: resolve
+    if: needs.resolve.outputs.skip != 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    strategy:
+      fail-fast: true
+      matrix:
+        config: [netplay, playback]
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "10.13"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: legacy
+
+      # Full history and tags: Dolphin's version string comes from
+      # `git describe`, and the Launcher reads it to decide whether to update.
+      - uses: actions/checkout@v7
+        with:
+          repository: project-slippi/Ishiiruka
+          ref: ${{ needs.resolve.outputs.tag }}
+          path: dolphin
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Archive the source (GPL-2.0)
+        if: matrix.config == 'netplay'
+        run: |
+          tar -czf "$RUNNER_TEMP/slippi-dolphin-$VERSION-source.tar.gz" \
+            --exclude .git --exclude 'dolphin/Externals/Qt' dolphin
+          ls -lh "$RUNNER_TEMP/slippi-dolphin-$VERSION-source.tar.gz"
+
+      - name: Install build tools (no Homebrew libraries)
+        run: |
+          set -euo pipefail
+          brew install pkgconfig
+          # Homebrew bottles are built for the runner's macOS. Make sure CMake
+          # can't find them, so it builds Dolphin's in-tree copies instead.
+          brew uninstall --ignore-dependencies libao hidapi libpng sound-touch 2>/dev/null || true
+          brew uninstall cmake 2>/dev/null || true
+          brew install performous/pinned_cmake3/cmake@3.31.7
+          cmake --version
+
+      - id: rust
+        run: echo "ver=$(sed -rn 's/^channel = "(.*)"/\1/p' dolphin/Externals/SlippiRustExtensions/rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ steps.rust.outputs.ver }}
+          rustflags: ""
+          cache: false
+
+      - name: Build
+        working-directory: dolphin
+        run: |
+          set -euo pipefail
+          # libao is an optional sound backend (macOS uses CoreAudio); turn it off.
+          grep -q "^CMAKE_FLAGS=''" build-mac.sh || { echo "::error::build-mac.sh changed upstream"; exit 1; }
+          sed -i '' "s/^CMAKE_FLAGS=''/CMAKE_FLAGS='-DENABLE_AO=OFF'/" build-mac.sh
+          bash ./build-mac.sh ${{ matrix.config }}
+          rm -f build/Binaries/traversal_server
+
+      - name: Verify
+        id: verify
+        run: |
+          set -euo pipefail
+          app="dolphin/build/Binaries/Slippi Dolphin.app"
+          bash legacy/scripts/check-minos.sh "$MACOSX_DEPLOYMENT_TARGET" "$app" | tee "$RUNNER_TEMP/minos.txt"
+          out=$(perl -e 'alarm 60; exec @ARGV' "$app/Contents/MacOS/Slippi Dolphin" --version 2>&1 || true)
+          echo "--version: $out"
+          grep -qF "$VERSION" <<<"$out" || { echo "::error::Dolphin --version doesn't report $VERSION"; exit 1; }
+          { echo "### ${{ matrix.config }}"; echo "\`--version\`: $out"; echo '```'; cat "$RUNNER_TEMP/minos.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package DMG
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          dmg="out/Slippi-Dolphin-$VERSION-legacy-${{ matrix.config }}-Mac.dmg"
+          for i in 1 2 3; do
+            hdiutil create -volname "Slippi Dolphin Installer" -srcfolder dolphin/build/Binaries -ov -format UDZO "$dmg" && break
+            sleep 10
+          done
+          [[ -f "$dmg" ]]
+          cp "$RUNNER_TEMP/minos.txt" "out/minos-${{ matrix.config }}.txt"
+          if [[ -f "$RUNNER_TEMP/slippi-dolphin-$VERSION-source.tar.gz" ]]; then
+            mv "$RUNNER_TEMP/slippi-dolphin-$VERSION-source.tar.gz" out/
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dolphin-${{ matrix.config }}
+          path: out
+          if-no-files-found: error
+
+  publish:
+    name: Publish the Dolphin release
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      RELEASE: ${{ needs.resolve.outputs.release }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dolphin-*
+          path: out
+          merge-multiple: true
+
+      - name: Create or update the release
+        run: |
+          set -euo pipefail
+          cd out
+          netplay_minos=$(sed -n 's/^SUMMARY: //p' minos-netplay.txt)
+          playback_minos=$(sed -n 's/^SUMMARY: //p' minos-playback.txt)
+          rm minos-*.txt
+          shasum -a 256 * > SHA256SUMS.txt
+          cat > ../notes.md <<EOF
+          Unofficial rebuild of [Slippi Dolphin $TAG](https://github.com/project-slippi/Ishiiruka/releases/tag/$TAG) (Netplay and Playback) for macOS $MACOS_MIN+. Not affiliated with or supported by Project Slippi.
+
+          **You don't need to download this.** The Launcher from this repo installs it for you.
+
+          The official Mac build bundles Homebrew libraries (libao, hidapi) built for macOS 14, so it doesn't start on older macOS. This build uses the same source and tag, with Dolphin's bundled hidapi and without the optional libao sound backend.
+
+          * Netplay: $netplay_minos
+          * Playback: $playback_minos
+          * Source: \`slippi-dolphin-$VERSION-source.tar.gz\` (GPL-2.0)
+          EOF
+          title="Slippi Dolphin $VERSION for macOS $MACOS_MIN+ (unofficial, used by the Launcher)"
+          if gh release view "$RELEASE" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE" * -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE" -R "$GITHUB_REPOSITORY" --title "$title" --notes-file ../notes.md --latest=false
+          else
+            gh release create "$RELEASE" * -R "$GITHUB_REPOSITORY" --title "$title" --notes-file ../notes.md --latest=false
+          fi
+          echo "Published [$RELEASE]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$RELEASE)" >> "$GITHUB_STEP_SUMMARY"

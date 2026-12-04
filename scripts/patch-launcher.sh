@@ -128,6 +128,21 @@ replace src/main/setup.ts \
     }
     const result = await autoUpdater.checkForUpdatesAndNotify();'
 
+# --- Dolphin: download this repo's macOS 10.13 rebuild ----------------------
+echo "==> Dolphin download URL"
+cp "$FILES/legacy_dolphin_url.ts" src/dolphin/install/legacy_dolphin_url.ts
+replace src/dolphin/install/fetch_latest_version.ts \
+'import type { DolphinLaunchType } from "../types";' \
+'import type { DolphinLaunchType } from "../types";
+import { legacyMacDolphinUrl } from "./legacy_dolphin_url";'
+replace src/dolphin/install/fetch_latest_version.ts \
+'      darwin: res.data.getLatestDolphin.macDownloadUrl,' \
+'      darwin: legacyMacDolphinUrl(
+        dolphinType,
+        res.data.getLatestDolphin.version,
+        res.data.getLatestDolphin.macDownloadUrl,
+      ),'
+
 # --- Electron 26 API fixes ---------------------------------------------------
 # webUtils.getPathForFile was added in Electron 29. In Electron 26 the File
 # object from a drag-and-drop still carries its absolute path as File.path.

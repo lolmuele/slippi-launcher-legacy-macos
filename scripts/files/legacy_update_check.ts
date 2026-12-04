@@ -7,17 +7,25 @@ import { app, dialog, shell } from "electron";
 import log from "electron-log";
 import { coerce, gt } from "semver";
 
-import { getLatestRelease } from "./fetch_cross_origin/github";
-
 const OWNER = "lolmuele";
 const REPO = "slippi-launcher-legacy-macos";
 const RELEASES_URL = `https://github.com/${OWNER}/${REPO}/releases/latest`;
+// "latest" is always a Launcher release (vX.Y.Z-legacy); the repo's Dolphin
+// releases are published with --latest=false.
+const LATEST_API = `https://api.github.com/repos/${OWNER}/${REPO}/releases/latest`;
 
 let notifiedVersion: string | undefined;
 
 export async function checkForLegacyUpdate(): Promise<{ updateAvailable: boolean }> {
   try {
-    const release = await getLatestRelease(OWNER, REPO);
+    const res = await fetch(LATEST_API, { headers: { Accept: "application/vnd.github+json" } });
+    if (!res.ok) {
+      throw new Error(`GitHub returned ${res.status}`);
+    }
+    const release = (await res.json()) as { tag_name: string };
+    if (!/^v\d+\.\d+\.\d+-legacy$/.test(release.tag_name)) {
+      return { updateAvailable: false };
+    }
     const latest = coerce(release.tag_name)?.version;
     const current = app.getVersion();
     if (!latest || !gt(latest, current)) {

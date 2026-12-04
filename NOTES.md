@@ -33,6 +33,7 @@ under Electron 26.6.10 / Node 18.16.1 and the database migrations run).
 | 9 | `src/main/setup.ts` + new `src/main/legacy_update_check.ts` | on macOS, "check for updates" looks at this repo's releases and offers to open the download page; never downloads or installs | the official updater would replace this build with one that needs macOS 11. Dolphin updates are untouched. |
 | 10 | new `src/legacy_polyfills.ts`, imported first in `src/main/main.ts` and `src/renderer/index.tsx` | `import "core-js/es"` | the bundler lowers syntax but doesn't add missing built-ins (`Object.groupBy`, `Promise.withResolvers`, Set methods, …) that Chromium 116 / Node 18 lack. Web APIs are left alone. Worker threads aren't covered. |
 | 11 | `src/main/preload.ts` | `webUtils.getPathForFile(file)` → `file.path` | `webUtils` was added in Electron 29; in 26, `File.path` still holds the dropped file's path |
+| 12 | `src/dolphin/install/fetch_latest_version.ts` + new `legacy_dolphin_url.ts` | on macOS, stable Dolphin (Netplay and Playback) downloads from this repo's `dolphin-vX.Y.Z-legacy` release instead of the official DMG. The version still comes from Slippi's API. | the official Mac Dolphin doesn't load on macOS < 14 (see below) |
 
 Left alone on purpose: `productName` (it names the settings folder, so
 renaming it would hide the user's settings and replays) and the version
@@ -70,14 +71,34 @@ The `minos` scan and `LSMinimumSystemVersion` are the real compatibility check.
 
 ## Slippi Dolphin
 
-The Launcher downloads stable Slippi Dolphin (Ishiiruka) itself. Its CMake
-build targets 10.13, but upstream bundles Homebrew libraries that could need a
-newer macOS, so the `check-dolphin` job scans the latest official Mac DMG on
-every build. If it ever fails, Dolphin has to be rebuilt for 10.13 (see the
-plan, Step 4). The mainline Dolphin beta targets macOS 11 and can't be used.
+The Launcher downloads stable Slippi Dolphin (Ishiiruka) itself, one build for
+Netplay and one for Playback, both from the `project-slippi/Ishiiruka` source.
+Its CMake build targets 10.13, but upstream's CI bundles Homebrew's `libao` and
+`hidapi`, which are built for the runner's macOS. Scanning the official v3.7.0
+Mac DMG found `libao.4.dylib` and `libhidapi.0.15.0.dylib` with **minos 14.0**,
+so the official Dolphin can't start on 10.13–10.15.
+
+`dolphin.yml` (called by the daily build) rebuilds the latest Ishiiruka tag
+for both configs on the same Intel runner, with these changes:
+
+* `-DENABLE_AO=OFF`: libao is an optional sound backend; macOS uses CoreAudio.
+* Homebrew's `libao`, `hidapi`, `libpng` and `sound-touch` are uninstalled, so
+  CMake builds Dolphin's in-tree copies (`Externals/hidapi`, `Externals/libpng`,
+  `Externals/soundtouch`) for 10.13.
+* `MACOSX_DEPLOYMENT_TARGET=10.13`, which the Rust extension's Cargo build follows.
+* Full git history, so `Slippi Dolphin --version` reports the real version.
+  The Launcher compares it with Slippi's API to decide whether to update.
+
+It checks every binary with `check-minos.sh` and checks `--version`, then
+publishes `dolphin-vX.Y.Z-legacy` (not marked "Latest") with both DMGs and the
+source. When upstream ships a new Dolphin, the API reports the new version
+right away, but the rebuild can take up to a day. Until then the Launcher's
+Dolphin update fails and the installed Dolphin keeps working.
+
+The mainline Dolphin beta targets macOS 11 and can't be used.
 
 ## Version log
 
-* **v2.15.2**: first build. Patches 1–11. Verified locally on Linux with
+* **v2.15.2**: first build. Patches 1–12. Verified locally on Linux with
   Electron 26.6.10: install, both typechecks, production build, database
   migrations, and a launch with a clean renderer console.

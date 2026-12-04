@@ -3,6 +3,8 @@ name: Build legacy macOS Launcher
 # Builds the latest upstream Slippi Launcher with Electron 26 so it runs on
 # macOS 10.13–10.15, checks it, and publishes it as a release of this repo.
 # Runs daily; does nothing if this upstream version was already published.
+# Also rebuilds Slippi Dolphin for old macOS when upstream releases a new one
+# (dolphin.yml).
 
 on:
   workflow_dispatch:
@@ -78,39 +80,11 @@ jobs:
             echo "Building $release from upstream $tag with Electron $electron for macOS $MACOS_MIN." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-  check-dolphin:
-    name: Check Slippi Dolphin runs on macOS ${{ inputs.macos_min || '10.13' }}
-    needs: resolve
-    if: needs.resolve.outputs.skip != 'true'
-    runs-on: macos-15-intel
-    outputs:
-      tag: ${{ steps.d.outputs.tag }}
-      summary: ${{ steps.d.outputs.summary }}
-    steps:
-      - uses: actions/checkout@v7
-      - id: d
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          tag=$(gh api repos/project-slippi/Ishiiruka/releases/latest --jq .tag_name)
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          gh release download "$tag" -R project-slippi/Ishiiruka -p '*-Mac.dmg' -D "$RUNNER_TEMP/dolphin"
-          dmg=$(ls "$RUNNER_TEMP"/dolphin/*.dmg)
-          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dolphin-mnt" "$dmg"
-          set +e
-          bash scripts/check-minos.sh "$MACOS_MIN" "$RUNNER_TEMP/dolphin-mnt" | tee "$RUNNER_TEMP/dolphin-minos.txt"
-          rc=${PIPESTATUS[0]}
-          set -e
-          echo "Rust extension files:"; find "$RUNNER_TEMP/dolphin-mnt" -iname '*slippi_rust*' || true
-          hdiutil detach "$RUNNER_TEMP/dolphin-mnt" || true
-          summary=$(sed -n 's/^SUMMARY: //p' "$RUNNER_TEMP/dolphin-minos.txt")
-          echo "summary=$summary" >> "$GITHUB_OUTPUT"
-          { echo "### Slippi Dolphin $tag"; echo '```'; cat "$RUNNER_TEMP/dolphin-minos.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          if [[ $rc -ne 0 ]]; then
-            echo "::error::Official Slippi Dolphin $tag needs a newer macOS than $MACOS_MIN. See PLAN Step 4: rebuild it for $MACOS_MIN."
-          fi
-          exit $rc
+  dolphin:
+    name: Slippi Dolphin for macOS 10.13
+    uses: ./.github/workflows/dolphin.yml
+    with:
+      force: false
 
   build:
     name: Build and test the Launcher
@@ -261,7 +235,7 @@ jobs:
 
   publish:
     name: Publish the release
-    needs: [resolve, check-dolphin, build]
+    needs: [resolve, dolphin, build]
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -271,8 +245,8 @@ jobs:
       ELECTRON: ${{ needs.resolve.outputs.electron }}
       LAUNCHER_MINOS: ${{ needs.build.outputs.minos }}
       SMOKE: ${{ needs.build.outputs.smoke }}
-      DOLPHIN_TAG: ${{ needs.check-dolphin.outputs.tag }}
-      DOLPHIN_MINOS: ${{ needs.check-dolphin.outputs.summary }}
+      DOLPHIN_TAG: ${{ needs.dolphin.outputs.tag }}
+      DOLPHIN_MINOS: ${{ needs.dolphin.outputs.summary }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -295,7 +269,7 @@ jobs:
           * Upstream: [$TAG]($upstream) (see its changelog)
           * Electron $ELECTRON (Chromium 116, Node 18) instead of upstream's Electron 34, which needs macOS 11. Electron 26 no longer receives security fixes.
           * Launcher binaries: $LAUNCHER_MINOS
-          * Slippi Dolphin $DOLPHIN_TAG (downloaded by the Launcher): $DOLPHIN_MINOS
+          * Slippi Dolphin $DOLPHIN_TAG, which the Launcher downloads: $DOLPHIN_MINOS. The official Mac build needs macOS 14, so the Launcher gets Dolphin from this repo instead.
           * Launch test on GitHub's macOS 15 Intel runner: $SMOKE
           * Changes from upstream: [NOTES.md]($repo_url/blob/main/NOTES.md). Patched source: \`slippi-launcher-$VERSION-legacy-source.tar.gz\` (GPL-3.0).
           EOF
