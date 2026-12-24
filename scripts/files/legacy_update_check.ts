@@ -14,7 +14,7 @@ const RELEASES_URL = `https://github.com/${OWNER}/${REPO}/releases/latest`;
 // releases are published with --latest=false.
 const LATEST_API = `https://api.github.com/repos/${OWNER}/${REPO}/releases/latest`;
 
-let notifiedVersion: string | undefined;
+let dialogOpen = false;
 
 export async function checkForLegacyUpdate(): Promise<{ updateAvailable: boolean }> {
   try {
@@ -33,8 +33,8 @@ export async function checkForLegacyUpdate(): Promise<{ updateAvailable: boolean
     }
 
     log.info(`Legacy macOS build ${latest} is available (running ${current})`);
-    if (notifiedVersion !== latest) {
-      notifiedVersion = latest;
+    if (!dialogOpen) {
+      dialogOpen = true;
       // Don't await: the startup check must not wait for the user to click.
       dialog
         .showMessageBox({
@@ -49,7 +49,10 @@ export async function checkForLegacyUpdate(): Promise<{ updateAvailable: boolean
           cancelId: 1,
         })
         .then(({ response }) => (response === 0 ? shell.openExternal(RELEASES_URL) : undefined))
-        .catch(log.warn);
+        .catch(log.warn)
+        .finally(() => {
+          dialogOpen = false;
+        });
     }
     return { updateAvailable: true };
   } catch (err) {
