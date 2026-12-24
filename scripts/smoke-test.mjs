@@ -49,7 +49,7 @@ async function findPage() {
   for (let i = 0; i < 90; i++) {
     if (exited) return null;
     try {
-      const targets = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
+      const targets = await (await fetch(`http://127.0.0.1:${PORT}/json/list`, { signal: AbortSignal.timeout(5000) })).json();
       const page = targets.find((t) => t.type === "page" && /index\.html/.test(t.url));
       if (page) return page;
     } catch {
@@ -59,6 +59,11 @@ async function findPage() {
   }
   return null;
 }
+
+// Every answer has a limit: a frozen page or a dead app would never answer, and
+// the test would end without a report.
+const withTimeout = (promise, ms, what) =>
+  Promise.race([promise, sleep(ms).then(() => Promise.reject(new Error(`${what}: no answer in ${ms / 1000}s`)))]);
 
 function cdp(wsUrl) {
   const ws = new WebSocket(wsUrl);
@@ -75,18 +80,26 @@ function cdp(wsUrl) {
       listeners.forEach((fn) => fn(msg));
     }
   });
-  const ready = new Promise((resolve, reject) => {
-    ws.addEventListener("open", resolve);
-    ws.addEventListener("error", reject);
-  });
+  const ready = withTimeout(
+    new Promise((resolve, reject) => {
+      ws.addEventListener("open", resolve);
+      ws.addEventListener("error", reject);
+    }),
+    10_000,
+    "DevTools connection"
+  );
   return {
     ready,
     send: (method, params = {}) =>
-      new Promise((resolve, reject) => {
-        const msgId = ++id;
-        pending.set(msgId, { resolve, reject });
-        ws.send(JSON.stringify({ id: msgId, method, params }));
-      }),
+      withTimeout(
+        new Promise((resolve, reject) => {
+          const msgId = ++id;
+          pending.set(msgId, { resolve, reject });
+          ws.send(JSON.stringify({ id: msgId, method, params }));
+        }),
+        30_000,
+        method
+      ),
     on: (fn) => listeners.push(fn),
     close: () => ws.close(),
   };
