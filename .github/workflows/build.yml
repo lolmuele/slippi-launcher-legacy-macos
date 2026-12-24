@@ -279,11 +279,16 @@ jobs:
         run: |
           set -euo pipefail
           title="Slippi Launcher $VERSION for macOS $MACOS_MIN+ (unofficial)"
+          # The README's download link and the app's update notice follow "Latest",
+          # so a hand-built older tag must not take it.
+          current=$(gh release list -R "$GITHUB_REPOSITORY" --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')
+          newest=$(printf '%s\n%s\n' "$current" "$RELEASE" | sort -V | tail -1)
+          latest=$([[ "$newest" == "$RELEASE" ]] && echo true || echo false)
           if gh release view "$RELEASE" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$RELEASE" out/* -R "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$RELEASE" -R "$GITHUB_REPOSITORY" --title "$title" --notes-file notes.md --latest
+            gh release edit "$RELEASE" -R "$GITHUB_REPOSITORY" --title "$title" --notes-file notes.md --latest="$latest"
           else
-            gh release create "$RELEASE" out/* -R "$GITHUB_REPOSITORY" --title "$title" --notes-file notes.md --latest
+            gh release create "$RELEASE" out/* -R "$GITHUB_REPOSITORY" --title "$title" --notes-file notes.md --latest="$latest"
           fi
           echo "Published [$RELEASE]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$RELEASE)" >> "$GITHUB_STEP_SUMMARY"
 
